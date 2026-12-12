@@ -49,6 +49,19 @@ logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"), format="%(asctime
 log = logging.getLogger("proton-drive-mcp")
 audit = logging.getLogger("proton-drive-mcp.audit")
 
+
+class _HideFileTokens(logging.Filter):
+    """Access log lines show /files/<redacted>: a link's token is its credential until used."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        args = record.args
+        if isinstance(args, tuple) and len(args) > 2 and str(args[2]).startswith("/files/"):
+            record.args = (*args[:2], "/files/<redacted>", *args[3:])
+        return True
+
+
+logging.getLogger("uvicorn.access").addFilter(_HideFileTokens())
+
 # ---------------------------------------------------------------- config
 ACCOUNTS_DIR = Path(os.environ.get("DATA_DIR", "/data")) / "accounts"
 ENABLE_WRITE = os.environ.get("ENABLE_WRITE") == "1"

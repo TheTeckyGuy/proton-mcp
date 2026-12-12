@@ -153,3 +153,12 @@ def test_upload_link_takes_one_file(app, monkeypatch):
     big = S.op_upload_link()["upload_id"]
     app.body = b"x" * 1001
     assert app(f"/files/{big}", method="PUT") == 413
+
+
+def test_access_log_hides_file_tokens():
+    import logging
+
+    rec = logging.LogRecord("uvicorn.access", logging.INFO, "", 0, '%s - "%s %s HTTP/%s" %d',
+                            ("1.2.3.4:5", "GET", "/files/s3cret-token", "1.1", 200), None)
+    assert logging.getLogger("uvicorn.access").filter(rec)
+    assert "s3cret" not in rec.getMessage() and "/files/<redacted>" in rec.getMessage()

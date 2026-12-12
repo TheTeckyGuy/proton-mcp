@@ -154,3 +154,12 @@ def test_draft_card_is_wired():
     html = list(anyio.run(S.server.read_resource, S.CARD_URI))[0].content
     assert html.lstrip().lower().startswith("<!doctype html") and "ui/initialize" in html
     assert "http://" not in html and "https://" not in html.replace("https://www.w3.org", "")  # nothing external
+
+
+def test_access_log_hides_file_tokens():
+    import logging
+
+    rec = logging.LogRecord("uvicorn.access", logging.INFO, "", 0, '%s - "%s %s HTTP/%s" %d',
+                            ("1.2.3.4:5", "GET", "/files/s3cret-token", "1.1", 200), None)
+    assert logging.getLogger("uvicorn.access").filter(rec)
+    assert "s3cret" not in rec.getMessage() and "/files/<redacted>" in rec.getMessage()
