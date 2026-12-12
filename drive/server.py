@@ -215,7 +215,7 @@ def _time(value: Any) -> str | None:
 def _node(raw: Any, parent: str) -> dict[str, Any]:
     """One CLI node (the SDK's NodeEntity as JSON) -> a compact item. Every assumption about the raw
     field names lives here.
-    shortcut: field names are read from the SDK's types, not yet seen live; fix them here if a field comes back empty."""
+    Field names checked against CLI 0.9.0 output; a CLI update that renames one shows up here as an empty field."""
     raw = _ok(raw) if isinstance(raw, dict) and "ok" in raw else raw
     raw = raw if isinstance(raw, dict) else {}
     rev = _ok(raw.get("activeRevision")) or {}
