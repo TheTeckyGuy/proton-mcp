@@ -16,7 +16,7 @@ on:
   pull_request:   # every PR, so the required ci-ok check always reports
   push:
     branches: [main]
-    paths: ["bridge/**", "mail/**", ".github/workflows/build.yml"]
+    paths: ["bridge/**", "mail/**", "drive/**", ".github/workflows/build.yml"]
   schedule:
     - cron: "17 6 * * *"
   workflow_dispatch:
@@ -58,12 +58,13 @@ jobs:
           skip=false
           if [ "$GITHUB_EVENT_NAME" = schedule ] \
              && docker manifest inspect "$prefix/proton-bridge:$v" >/dev/null 2>&1 \
-             && docker manifest inspect "$prefix/proton-mail-mcp:sha-${GITHUB_SHA::7}" >/dev/null 2>&1; then
+             && docker manifest inspect "$prefix/proton-mail-mcp:sha-${GITHUB_SHA::7}" >/dev/null 2>&1 \
+             && docker manifest inspect "$prefix/proton-drive-mcp:sha-${GITHUB_SHA::7}" >/dev/null 2>&1; then
             skip=true; echo "Bridge $v and commit ${GITHUB_SHA::7} already published, nothing to do"
           fi
           { echo "prefix=$prefix"; echo "bridge=$v"; echo "skip=$skip"; echo "publish=$PUBLISH"; } >> "$GITHUB_OUTPUT"
 
-  # Unit tests of the MCP server, in the same Python and dependencies as the published image.
+  # Unit tests of the MCP servers, in the same Python and dependencies as the published image.
   test:
     runs-on: ubuntu-latest
     steps:
@@ -71,6 +72,7 @@ jobs:
         with:
           persist-credentials: false
       - run: docker build --target test mail
+      - run: docker build --target test drive
 
   bridge:
     needs: version
@@ -127,8 +129,35 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+  drive:
+    needs: version
+    if: needs.version.outputs.skip != 'true'
+    uses: docker/github-builder/.github/workflows/build.yml@484676bccc2a2e573625b1b506d935e1224ee334 # v1.21.0
+    permissions:
+      contents: read
+      id-token: write
+      packages: write
+    with:
+      output: image
+      push: ${{ needs.version.outputs.publish == 'true' }}
+      context: drive
+      platforms: linux/amd64,linux/arm64
+      cache: true
+      cache-mode: max
+      sign: "false"   # cosign -> GHCR is rejected; see the attest job
+      set-meta-labels: true
+      meta-images: ${{ needs.version.outputs.image-prefix }}/proton-drive-mcp
+      meta-tags: |
+        type=sha,format=short,prefix=sha-
+        type=raw,value=latest
+    secrets:
+      registry-auths: |
+        - registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
   attest:
-    needs: [version, bridge, mail]
+    needs: [version, bridge, mail, drive]
     if: needs.version.outputs.publish == 'true' && needs.version.outputs.skip != 'true'
     runs-on: ubuntu-latest
     permissions:
@@ -141,6 +170,7 @@ jobs:
         include:
           - { image: proton-bridge, job: bridge }
           - { image: proton-mail-mcp, job: mail }
+          - { image: proton-drive-mcp, job: drive }
     steps:
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
@@ -153,7 +183,7 @@ jobs:
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-name: ${{ needs.version.outputs.image-prefix }}/${{ matrix.image }}
-          subject-digest: ${{ matrix.job == 'bridge' && needs.bridge.outputs.digest || needs.mail.outputs.digest }}
+          subject-digest: ${{ needs[matrix.job].outputs.digest }}
           push-to-registry: true
       - run: sleep 30
         if: steps.try1.outcome == 'failure'
@@ -163,7 +193,7 @@ jobs:
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-name: ${{ needs.version.outputs.image-prefix }}/${{ matrix.image }}
-          subject-digest: ${{ matrix.job == 'bridge' && needs.bridge.outputs.digest || needs.mail.outputs.digest }}
+          subject-digest: ${{ needs[matrix.job].outputs.digest }}
           push-to-registry: true
       - run: sleep 60
         if: steps.try2.outcome == 'failure'
@@ -172,17 +202,17 @@ jobs:
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-name: ${{ needs.version.outputs.image-prefix }}/${{ matrix.image }}
-          subject-digest: ${{ matrix.job == 'bridge' && needs.bridge.outputs.digest || needs.mail.outputs.digest }}
+          subject-digest: ${{ needs[matrix.job].outputs.digest }}
           push-to-registry: true
 
   # Single required status check for branch protection / Dependabot auto-merge.
   ci-ok:
     if: always()
-    needs: [version, test, bridge, mail, attest]
+    needs: [version, test, bridge, mail, drive, attest]
     runs-on: ubuntu-latest
     steps:
       - env:
-          RESULTS: ${{ needs.version.result }} ${{ needs.bridge.result }} ${{ needs.mail.result }}
+          RESULTS: ${{ needs.version.result }} ${{ needs.bridge.result }} ${{ needs.mail.result }} ${{ needs.drive.result }}
           TEST: ${{ needs.test.result }}
           ATTEST: ${{ needs.attest.result }}
           PUBLISH: ${{ needs.version.outputs.publish }}

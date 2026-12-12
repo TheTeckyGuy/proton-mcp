@@ -7,6 +7,7 @@ name: proton-mcp
 #   edge       : external network shared with whatever exposes the MCP (reverse proxy,
 #                tunnel connector...) -> proton-mail-mcp:8000, plus egress for proton-mail-mcp to
 #                fetch the JWKS. Name: EDGE_NETWORK (default "edge").
+#   drive-out  : proton-drive-mcp -> internet (Proton API). Optional Drive service: COMPOSE_PROFILES=drive.
 # No ports are published.
 
 services:
@@ -57,8 +58,34 @@ services:
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
 
+  proton-drive-mcp:
+    image: ${IMAGE_PREFIX:-ghcr.io/tuxity}/proton-drive-mcp:${DRIVE_MCP_VERSION:-latest}
+    profiles: [drive]   # optional: COMPOSE_PROFILES=drive in .env
+    restart: unless-stopped
+    environment:
+      PUBLIC_HOSTNAME: ${DRIVE_PUBLIC_HOSTNAME:-}
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-}
+      AUTH_JWT_HEADER: ${AUTH_JWT_HEADER}
+      AUTH_JWKS_URL: ${AUTH_JWKS_URL}
+      AUTH_ISSUER: ${AUTH_ISSUER}
+      AUTH_AUDIENCE: ${AUTH_AUDIENCE}
+      AUTH_ALGORITHMS: ${AUTH_ALGORITHMS:-RS256,ES256}
+      ALLOWED_EMAILS: ${ALLOWED_EMAILS:-}
+      ENABLE_WRITE: ${DRIVE_ENABLE_WRITE:-0}
+      ENABLE_TRASH: ${DRIVE_ENABLE_TRASH:-0}
+      ENABLE_FILE_LINKS: ${DRIVE_ENABLE_FILE_LINKS:-0}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    volumes:
+      - drive-data:/data
+    networks: [drive-out, edge]
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
 networks:
   bridge-out: {}
+  drive-out: {}
   mail:
     internal: true
   edge:
@@ -68,6 +95,7 @@ networks:
 volumes:
   bridge-data: {}
   bridge-cert: {}
+  drive-data: {}
 
 secrets:
   accounts:

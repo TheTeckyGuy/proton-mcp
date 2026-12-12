@@ -1,18 +1,23 @@
 # proton-mcp
 
-A remote [MCP](https://modelcontextprotocol.io) server for **Proton Mail**, through Proton Mail
-Bridge. Any MCP client (Claude, …) can search and read your mail and write drafts. Everything that
-changes your mailbox is **off by default**. Proton Drive is planned.
+Remote [MCP](https://modelcontextprotocol.io) servers for **Proton Mail** (through Proton Mail Bridge)
+and **Proton Drive** (through Proton's official Drive CLI, optional). Any MCP client (Claude, …) can read
+your mail and write drafts, and browse and read your Drive. Everything that changes your data is
+**off by default**.
 
 ## Tools
 
 | | Tools |
 |---|---|
-| Always on | `list_accounts` `list_folders` `search_emails` `read_email` `get_thread` `get_attachment` `create_draft` `update_draft` |
+| **Mail**, always on | `list_accounts` `list_folders` `search_emails` `read_email` `get_thread` `get_attachment` `create_draft` `update_draft` |
 | `ENABLE_ORGANIZE=1` | `label_email` `unlabel_email` `move_email` `mark_email` `create_label` `rename_label` `delete_label` |
 | `ENABLE_TRASH=1` | `move_to_trash` (never deletes permanently) |
 | `ENABLE_SEND=1` | `send_draft` (preview + confirm token, then sends) |
 | `ENABLE_ATTACHMENT_LINKS=1` | `get_attachment_link`, `get_upload_link` (single-use file links, see below) |
+| **Drive**, always on | `list_accounts` `list_folder` `get_info` `read_file` |
+| `DRIVE_ENABLE_WRITE=1` | `create_folder` `upload_file` `rename` `move` `copy` (never overwrites) |
+| `DRIVE_ENABLE_TRASH=1` | `move_to_trash` `restore_from_trash` (no permanent deletion) |
+| `DRIVE_ENABLE_FILE_LINKS=1` | `get_download_link`, `get_upload_link` |
 
 Drafts support replies, forwards, attachments and any of your addresses. In clients that support
 [MCP Apps](https://modelcontextprotocol.io/docs/extensions/apps) (e.g. claude.ai), a draft shows up as a
@@ -49,6 +54,10 @@ sudo chown 10001:10001 secrets/accounts.toml && sudo chmod 400 secrets/accounts.
 docker compose up -d
 ```
 
+Drive (optional): set `COMPOSE_PROFILES=drive` and `DRIVE_PUBLIC_HOSTNAME` in `.env` (proxied to
+`http://proton-drive-mcp:8000`), run `docker compose run --rm proton-drive-mcp login <account>` per
+account, open the printed link on any device to sign in, then `docker compose up -d`.
+
 Then add `https://<your-hostname>/mcp` to your client. Update with
 `docker compose pull && docker compose up -d`; new Bridge versions arrive as PRs automatically.
 
@@ -62,10 +71,12 @@ Then add `https://<your-hostname>/mcp` to your client. Update with
   10-minute token is the credential): your proxy must let `/files/*` through without login.
 - **Telemetry:** Bridge sends none if it's off in your Proton account's privacy settings.
 - `get_thread` needs All Mail: run `all-mail-visibility show` in `bridge init`.
+- **Drive has no search:** the client navigates by path from `/my-files`. The Drive CLI is pre-1.0,
+  and its telemetry follows your Proton account's privacy setting (crash reports may be sent first).
 - Filters, auto-forwarding and other account settings aren't reachable through Bridge.
 - 403 although the proxy let you in: `docker compose logs proton-mail-mcp` says why.
 
 ## Development
 
-`docker build --target test mail` runs the tests (fake Bridge, synthetic data); CI runs them on
-every change. `DANGEROUSLY_DISABLE_AUTH=1` is for local testing only.
+`docker build --target test mail` and `docker build --target test drive` run the tests (fake Bridge
+and Drive CLI, synthetic data); CI runs them on every change. `DANGEROUSLY_DISABLE_AUTH=1` is for local testing only.
