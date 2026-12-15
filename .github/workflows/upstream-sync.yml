@@ -1,0 +1,29 @@
+# Weekly: if tuxity/proton-mcp has commits your fork doesn't, open a PR to bring them in.
+# Never merges on its own: this code reads your mail, so read the diff first.
+# Merging it pushes to main, which runs the upstream build workflow and publishes new images.
+name: upstream-sync
+on:
+  schedule:
+    - cron: "0 7 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  open-pr:
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_OWNER: tuxity
+        run: |
+          ahead="$(gh api "repos/$GITHUB_REPOSITORY/compare/main...$UPSTREAM_OWNER:main" --jq .ahead_by)"
+          if [ "$ahead" = 0 ]; then echo "fork is up to date"; exit 0; fi
+          open="$(gh api "repos/$GITHUB_REPOSITORY/pulls?state=open&head=$UPSTREAM_OWNER:main" --jq length)"
+          if [ "$open" != 0 ]; then echo "sync PR already open"; exit 0; fi
+          gh api "repos/$GITHUB_REPOSITORY/pulls" \
+            -f base=main -f head="$UPSTREAM_OWNER:main" \
+            -f title="Sync with upstream $UPSTREAM_OWNER/proton-mcp ($ahead commits)" \
+            -f body="Upstream changes to review before merging. Merging publishes new images."
