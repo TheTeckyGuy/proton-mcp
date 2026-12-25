@@ -13,6 +13,8 @@ Capabilities:
   - get_attachment_link, get_upload_link (ENABLE_ATTACHMENT_LINKS=1) -> single-use 10-minute file links
   - send_draft (ENABLE_SEND=1)                       -> sends an existing draft via Bridge SMTP,
                                                         only with a confirm token from a preview call
+  - categories, the inbox tabs (CATEGORIES_URL)      -> not through Bridge: see categories.py;
+                                                        moving threads needs ENABLE_CATEGORIZE=1 too
 All write tools are off by default: the server is read-only + drafts unless enabled.
 
 Auth: every request must carry a JWT signed by the authenticating proxy in front of
@@ -62,6 +64,8 @@ from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, ConfigDict, Field
 
+import categories
+
 logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(name)s %(message)s")
 log = logging.getLogger("proton-mail-mcp")
 audit = logging.getLogger("proton-mail-mcp.audit")
@@ -94,6 +98,8 @@ ENABLE_ORGANIZE = os.environ.get("ENABLE_ORGANIZE") == "1"
 # Download links: GET https://PUBLIC_HOSTNAME/files/<token> skips the JWT check (the token is the credential),
 # so the proxy must let /files/ through without login. Off unless the proxy is set up for it.
 ENABLE_LINKS = os.environ.get("ENABLE_ATTACHMENT_LINKS") == "1"
+CATEGORIES_URL = os.environ.get("CATEGORIES_URL", "")  # internal proton-cli service; empty = no category tools
+ENABLE_CATEGORIZE = bool(CATEGORIES_URL) and os.environ.get("ENABLE_CATEGORIZE") == "1"
 TLS_GROUPS = os.environ.get("BRIDGE_TLS_GROUPS", "X25519MLKEM768")  # OpenSSL group list for MCP <-> Bridge
 
 def _csv(name: str, default: str = "") -> list[str]:
@@ -1439,6 +1445,7 @@ server = MCPServer(
             if ENABLE_SEND
             else "You cannot send. "
         )
+        + (categories.instructions(ENABLE_CATEGORIZE) if CATEGORIES_URL else "")
         + UNTRUSTED_NOTICE
     ),
     version="0.1.0",
@@ -1712,6 +1719,10 @@ if ENABLE_SEND:
         return await _run("send_draft", account, op_send_draft, account, uid, confirm_token, out=SendResult)
 
 
+if CATEGORIES_URL:
+    categories.register(server, _run, RO, CATEGORIES_URL, ENABLE_CATEGORIZE)
+
+
 # ---------------------------------------------------------------- JWT auth middleware
 class JWTAuthMiddleware:
     """Pure ASGI middleware (streaming-safe). Validates the proxy's signed JWT on every HTTP request."""
@@ -1822,8 +1833,8 @@ def build_app():
         raise SystemExit(f"Missing required settings: {', '.join(missing)}")
     if DISABLE_AUTH:
         log.warning("!!! DANGEROUSLY_DISABLE_AUTH=1: local testing only !!!")
-    log.info("write tools: organize=%s move_to_trash=%s send_draft=%s attachment_links=%s",
-             ENABLE_ORGANIZE, ENABLE_TRASH, ENABLE_SEND, ENABLE_LINKS)
+    log.info("write tools: organize=%s move_to_trash=%s send_draft=%s attachment_links=%s categorize=%s",
+             ENABLE_ORGANIZE, ENABLE_TRASH, ENABLE_SEND, ENABLE_LINKS, ENABLE_CATEGORIZE)
     app = server.streamable_http_app(
         stateless_http=True,
         json_response=True,
