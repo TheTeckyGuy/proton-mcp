@@ -25,5 +25,6 @@ jobs:
           if [ "$open" != 0 ]; then echo "sync PR already open"; exit 0; fi
           gh api "repos/$GITHUB_REPOSITORY/pulls" \
             -f base=main -f head="$UPSTREAM_OWNER:main" \
+            -F maintainer_can_modify=false \
             -f title="Sync with upstream $UPSTREAM_OWNER/proton-mcp ($ahead commits)" \
             -f body="Upstream changes to review before merging. Merging publishes new images."
