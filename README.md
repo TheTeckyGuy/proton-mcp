@@ -14,6 +14,7 @@ your mail and write drafts, and browse and read your Drive. Everything that chan
 | `ENABLE_TRASH=1` | `move_to_trash` (never deletes permanently) |
 | `ENABLE_SEND=1` | `send_draft` (preview + confirm token, then sends) |
 | `ENABLE_ATTACHMENT_LINKS=1` | `get_attachment_link`, `get_upload_link` (single-use file links, see below) |
+| `CATEGORIES_URL=…` | `list_categories` `list_inbox_threads`, and `move_to_category` with `ENABLE_CATEGORIZE=1` (see below) |
 | **Drive**, always on | `list_accounts` `list_folder` `get_info` `read_file` |
 | `DRIVE_ENABLE_WRITE=1` | `create_folder` `upload_file` `rename` `move` `copy` (never overwrites) |
 | `DRIVE_ENABLE_TRASH=1` | `move_to_trash` `restore_from_trash` (no permanent deletion) |
@@ -74,6 +75,10 @@ Then add `https://<your-hostname>/mcp` to your client. Update with
 - **Drive has no search:** the client navigates by path from `/my-files`. The Drive CLI is pre-1.0,
   and its telemetry follows your Proton account's privacy setting (crash reports may be sent first).
 - Filters, auto-forwarding and other account settings aren't reachable through Bridge.
+- **Categories** (the inbox tabs) aren't in Bridge. Their tools ask an internal service that runs
+  [proton-cli](https://github.com/roman-16/proton-cli), which this repo doesn't ship: `mail/categories.py`
+  has the few HTTP calls it must answer. Keep it reachable from the mail MCP only, since it holds a session
+  for the whole account.
 - 403 although the proxy let you in: `docker compose logs proton-mail-mcp` says why.
 
 ## Development

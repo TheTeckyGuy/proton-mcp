@@ -18,7 +18,8 @@ from pathlib import Path
 import pytest
 
 os.environ.update(ENABLE_ORGANIZE="1", ENABLE_TRASH="1", ENABLE_SEND="1", ENABLE_ATTACHMENT_LINKS="1",
-                  PUBLIC_HOSTNAME="mcp.example.com", LOG_LEVEL="WARNING")
+                  PUBLIC_HOSTNAME="mcp.example.com", LOG_LEVEL="WARNING",
+                  CATEGORIES_URL="http://127.0.0.1:9", ENABLE_CATEGORIZE="1")
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import server as S  # noqa: E402
