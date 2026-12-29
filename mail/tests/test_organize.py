@@ -1,6 +1,6 @@
 import pytest
 
-from conftest import S, make_email
+from conftest import FakeIMAP, S, make_email
 
 
 @pytest.fixture
@@ -55,6 +55,55 @@ def test_labels_and_folders_lifecycle(store, call):
     assert "Labels/Trips" not in store.boxes
     with pytest.raises(ValueError):
         call("delete_label", account="test", name="Projects/2027")  # never a folder
+
+
+def test_only_an_empty_folder_is_deleted(store, inbox, call):
+    for name in ("Work/2027", "Workshop"):
+        call("create_label", account="test", name=name, kind="folder")
+    with pytest.raises(ValueError, match="subfolders.*Folders/Work/2027"):
+        call("delete_folder", account="test", name="Work")
+    call("move_email", account="test", uids=inbox[:2], to_folder="Folders/Work/2027")
+    with pytest.raises(ValueError, match="holds 2 emails"):
+        call("delete_folder", account="test", name="Work/2027")
+    assert len(store.boxes["Folders/Work/2027"].msgs) == 2
+    call("move_email", account="test", uids=list(store.boxes["Folders/Work/2027"].msgs), folder="Folders/Work/2027",
+         to_folder="INBOX")
+    assert call("delete_folder", account="test", name="Folders/Work/2027")["mailbox"] == "Folders/Work/2027"
+    assert call("delete_folder", account="test", name="Work")["status"] == "deleted"  # Workshop isn't inside it
+    assert "Folders/Workshop" in store.boxes and "Folders/Work" not in store.boxes
+
+
+@pytest.mark.parametrize("name", ["Nope", "Labels/Receipts", "Receipts", "INBOX", "Trash", "", "Work/", "Work*"])
+def test_delete_folder_takes_nothing_else(store, inbox, call, name):
+    before = set(store.boxes)
+    with pytest.raises(ValueError):
+        call("delete_folder", account="test", name=name)
+    assert set(store.boxes) == before
+
+
+def test_a_folder_that_cannot_be_counted_is_kept(store, inbox, call, monkeypatch):
+    monkeypatch.setattr(FakeIMAP, "status", lambda *a: ("NO", [b"busy"]))
+    with pytest.raises(ValueError, match="Could not check"):
+        call("delete_folder", account="test", name="Work")
+    assert "Folders/Work" in store.boxes
+
+
+@pytest.mark.parametrize("name, wire", [
+    ("Reçus", "Re&AOc-us"), ("R&D", "R&-D"), ("Copropriété", "Copropri&AOk-t&AOk-"), ("日本語", "&ZeVnLIqe-"),
+    ("台北", "&U,BTFw-"), ("plain 2026", "plain 2026"),  # RFC 3501, 5.1.3
+])
+def test_names_go_to_bridge_in_modified_utf7(store, inbox, call, name, wire):
+    assert S._utf7_encode(name) == wire and S._utf7_decode(wire) == name
+    call("create_label", account="test", name=name)
+    assert f"Labels/{name}" in [f["folder"] for f in call("list_folders", account="test", with_counts=True)["folders"]]
+    call("label_email", account="test", uids=inbox[:1], label=name)
+    assert len(call("search_emails", account="test", folder=f"Labels/{name}")["emails"]) == 1
+    call("rename_label", account="test", name=name, new_name=f"{name} é")
+    assert call("delete_label", account="test", name=f"{name} é")["status"] == "deleted"
+
+
+def test_a_name_that_is_not_utf7_is_shown_as_it_is():
+    assert S._utf7_decode("a &b") == "a &b" and S._utf7_decode("&A-") == "&A-"
 
 
 def test_trash_batch(store, inbox, call):

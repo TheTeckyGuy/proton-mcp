@@ -10,18 +10,23 @@ import contextlib
 import email
 import email.policy
 import os
+import json
 import re
 import sys
+import threading
 from email.message import EmailMessage
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 import pytest
 
 os.environ.update(ENABLE_ORGANIZE="1", ENABLE_TRASH="1", ENABLE_SEND="1", ENABLE_ATTACHMENT_LINKS="1",
                   PUBLIC_HOSTNAME="mcp.example.com", LOG_LEVEL="WARNING",
-                  CATEGORIES_URL="http://127.0.0.1:9", ENABLE_CATEGORIZE="1")
+                  CATEGORIES_URL="http://127.0.0.1:9", ENABLE_CATEGORIZE="1",
+                  ENABLE_EXPIRATION="1", ENABLE_UNSUBSCRIBE="1", ENABLE_RULES="1")
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import categories  # noqa: E402
 import server as S  # noqa: E402
 
 ME = "me@example.com"
@@ -76,6 +81,13 @@ def _unquote(v: str) -> str:
     return v[1:-1].replace('\\"', '"').replace("\\\\", "\\") if v.startswith('"') else v
 
 
+def _mailbox(arg: str) -> str:
+    """A mailbox argument. Like Bridge, refuse what isn't modified UTF-7."""
+    name = _unquote(arg)
+    assert name.isascii() and not re.search(r"&(?![A-Za-z0-9+,]*-)", name), f"not modified UTF-7: {name!r}"
+    return S._utf7_decode(name)
+
+
 def _uids(spec: str) -> list[int]:
     return [int(u) for u in spec.split(",")]
 
@@ -87,21 +99,21 @@ class FakeIMAP:
 
     # -- mailbox commands
     def select(self, name, readonly=False):
-        name = _unquote(name)
+        name = _mailbox(name)
         self.box = self.store.all_mail() if name == "All Mail" else self.store.boxes.get(name)
         self.name, self.readonly = name, readonly
         return ("OK", [str(len(self.box.msgs)).encode()]) if self.box else ("NO", [b"no such mailbox"])
 
     def list(self):
-        return "OK", [f'(\\HasNoChildren) "/" "{n}"'.encode() for n in self.store.boxes]
+        return "OK", [f'(\\HasNoChildren) "/" "{S._utf7_encode(n)}"'.encode() for n in self.store.boxes]
 
     def status(self, name, what):
-        box = self.store.boxes[_unquote(name)]
+        box = self.store.boxes[_mailbox(name)]
         unseen = sum("\\Seen" not in f for f, _ in box.msgs.values())
         return "OK", [f'"{_unquote(name)}" (MESSAGES {len(box.msgs)} UNSEEN {unseen})'.encode()]
 
     def create(self, name):
-        name = _unquote(name)
+        name = _mailbox(name)
         if name in self.store.boxes or name.split("/", 1)[-1] in {n.split("/", 1)[-1] for n in self.store.boxes}:
             return "NO", [b"409 Label or folder with this name already exists"]
         if name.startswith("Folders/") and name.count("/") > 1 and name.rsplit("/", 1)[0] not in self.store.boxes:
@@ -110,17 +122,17 @@ class FakeIMAP:
         return "OK", [b"created"]
 
     def rename(self, old, new):
-        old, new = _unquote(old), _unquote(new)
+        old, new = _mailbox(old), _mailbox(new)
         if old not in self.store.boxes:
             return "NO", [b"no such mailbox"]
         self.store.boxes[new] = self.store.boxes.pop(old)
         return "OK", [b"renamed"]
 
     def delete(self, name):
-        return ("OK", [b""]) if self.store.boxes.pop(_unquote(name), None) else ("NO", [b"no such mailbox"])
+        return ("OK", [b""]) if self.store.boxes.pop(_mailbox(name), None) else ("NO", [b"no such mailbox"])
 
     def append(self, name, flags, date, raw):
-        name = _unquote(name)
+        name = _mailbox(name)
         if name not in self.store.boxes:
             return "NO", [b"no such mailbox"]
         uid = self.store.boxes[name].add(raw, re.findall(r"\\\w+", flags or ""))
@@ -143,7 +155,7 @@ class FakeIMAP:
         if self.readonly:
             return "NO", [b"the mailbox is read-only"]
         if cmd in ("COPY", "MOVE"):
-            dest = self.store.boxes.get(_unquote(args[1]))
+            dest = self.store.boxes.get(_mailbox(args[1]))
             if dest is None:
                 return "NO", [b"no such mailbox"]
             if not uids:
@@ -284,6 +296,35 @@ def call():
         return result.structured_content if result.structured_content is not None else result.content
 
     return _call
+
+
+@pytest.fixture
+def service(monkeypatch):
+    """A stand-in for the internal proton-cli service."""
+    class Service(BaseHTTPRequestHandler):
+        def do(self):
+            raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            http.asked.append((self.command, self.path, json.loads(raw) if raw else None))
+            status, answer = http.answer
+            data = answer if isinstance(answer, bytes) else json.dumps(answer).encode()
+            self.send_response(status)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        do_GET = do_POST = do
+
+        def log_message(self, *args):
+            pass
+
+    http = HTTPServer(("127.0.0.1", 0), Service)
+    http.asked = []
+    threading.Thread(target=http.serve_forever, args=(0.02,), daemon=True).start()
+    real = categories.ask
+    # the tools were registered with the address in conftest: send them to this stand-in instead
+    monkeypatch.setattr(categories, "ask", lambda url, *a: real(f"http://127.0.0.1:{http.server_port}/", *a))
+    yield http
+    http.shutdown()
 
 
 def make_pdf(text: str) -> bytes:
