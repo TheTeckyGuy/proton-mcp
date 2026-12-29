@@ -1,8 +1,4 @@
 """The category tools against a stand-in for the internal proton-cli service. Synthetic data."""
-import json
-import threading
-from http.server import BaseHTTPRequestHandler, HTTPServer
-
 import pytest
 
 import categories
@@ -10,41 +6,15 @@ from conftest import S
 
 TID = "A" * 86 + "=="
 THREAD = {"id": TID, "subject": "Sale", "senders": [{"name": None, "address": "news@shop.example"}],
-          "last_message": "2026-12-25T10:00:00-05:00", "messages": 1, "unread": True, "categories": ["primary"]}
-
-
-@pytest.fixture
-def service(monkeypatch):
-    class Service(BaseHTTPRequestHandler):
-        def do(self):
-            raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
-            http.asked.append((self.command, self.path, json.loads(raw) if raw else None))
-            status, answer = http.answer
-            data = answer if isinstance(answer, bytes) else json.dumps(answer).encode()
-            self.send_response(status)
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
-            self.wfile.write(data)
-
-        do_GET = do_POST = do
-
-        def log_message(self, *args):
-            pass
-
-    http = HTTPServer(("127.0.0.1", 0), Service)
-    http.asked = []
-    threading.Thread(target=http.serve_forever, args=(0.02,), daemon=True).start()
-    real = categories.ask
-    # the tools were registered with the address in conftest: send them to this stand-in instead
-    monkeypatch.setattr(categories, "ask", lambda url, *a: real(f"http://127.0.0.1:{http.server_port}/", *a))
-    yield http
-    http.shutdown()
+          "last_message": "2026-12-25T10:00:00-05:00", "messages": 1, "unread": True, "categories": ["primary"], "expires": None}
 
 
 def test_list_categories(service, call):
     service.answer = 200, {"categories": [{"name": "primary", "shown": True}, {"name": "updates", "shown": False}]}
     assert call("list_categories")["categories"][1] == {"name": "updates", "shown": False}
-    assert service.asked == [("GET", "/categories", None)]
+    service.answer = 200, {"categories": [{"name": "primary", "shown": None}]}
+    assert call("list_categories")["categories"] == [{"name": "primary", "shown": None}]
+    assert service.asked == [("GET", "/categories", None)] * 2
 
 
 def test_list_inbox_threads_sends_only_what_was_given(service, call):

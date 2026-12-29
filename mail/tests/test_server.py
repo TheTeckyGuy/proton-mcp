@@ -20,7 +20,8 @@ READ_AND_DRAFT = ["create_draft", "get_attachment", "get_draft", "get_thread", "
 
 def tools_with(**flags):
     env = {**os.environ, "ENABLE_ORGANIZE": "0", "ENABLE_TRASH": "0", "ENABLE_SEND": "0",
-           "ENABLE_ATTACHMENT_LINKS": "0", "CATEGORIES_URL": "", "ENABLE_CATEGORIZE": "0", **flags}
+           "ENABLE_ATTACHMENT_LINKS": "0", "CATEGORIES_URL": "", "ENABLE_CATEGORIZE": "0", "ENABLE_EXPIRATION": "0",
+           "ENABLE_UNSUBSCRIBE": "0", "ENABLE_RULES": "0", **flags}
     code = "import server, anyio; print(sorted(t.name for t in anyio.run(server.server.list_tools)))"
     out = subprocess.run([sys.executable, "-c", code], cwd=MAIL, env=env, capture_output=True, text=True, check=True)
     return eval(out.stdout.strip().splitlines()[-1])  # noqa: S307 - our own subprocess output
@@ -35,20 +36,28 @@ def test_each_flag_adds_its_tools():
     assert set(tools_with(ENABLE_SEND="1")) - set(READ_AND_DRAFT) == {"send_draft"}
     assert set(tools_with(ENABLE_ATTACHMENT_LINKS="1")) - set(READ_AND_DRAFT) == {"get_attachment_link", "get_upload_link"}
     assert set(tools_with(ENABLE_ORGANIZE="1")) - set(READ_AND_DRAFT) == {
-        "label_email", "unlabel_email", "move_email", "mark_email", "create_label", "rename_label", "delete_label"}
-    assert tools_with(ENABLE_CATEGORIZE="1") == READ_AND_DRAFT  # nothing to ask without the service
+        "label_email", "unlabel_email", "move_email", "mark_email", "create_label", "rename_label", "delete_label",
+        "delete_folder"}
+    by_service = {"ENABLE_CATEGORIZE": {"move_to_category"}, "ENABLE_EXPIRATION": {"set_expiration"},
+                  "ENABLE_UNSUBSCRIBE": {"unsubscribe_list"}, "ENABLE_RULES": {"create_rule", "switch_rule"}}
+    assert tools_with(**dict.fromkeys(by_service, "1")) == READ_AND_DRAFT  # nothing to ask without the service
     url = "http://proton-mail-cli:8000"
-    assert set(tools_with(CATEGORIES_URL=url)) - set(READ_AND_DRAFT) == {"list_categories", "list_inbox_threads"}
-    assert "move_to_category" in tools_with(CATEGORIES_URL=url, ENABLE_CATEGORIZE="1")
+    reads = set(tools_with(CATEGORIES_URL=url))
+    assert reads - set(READ_AND_DRAFT) == {"list_categories", "list_inbox_threads", "list_mailing_lists",
+                                           "list_rules", "get_rule"}
+    for flag, tools in by_service.items():
+        assert set(tools_with(CATEGORIES_URL=url, **{flag: "1"})) - reads == tools
 
 
 def test_annotations_and_output_schemas():
     tools = {t.name: t for t in anyio.run(S.server.list_tools)}
     destructive = {n for n, t in tools.items() if t.annotations.destructive_hint}
-    assert destructive == {"move_to_trash", "send_draft", "delete_label"}
+    assert destructive == {"move_to_trash", "send_draft", "delete_label", "delete_folder", "set_expiration",
+                           "unsubscribe_list", "create_rule", "switch_rule"}
     assert {n for n, t in tools.items() if t.annotations.read_only_hint} == {
         "list_accounts", "list_folders", "search_emails", "read_email", "get_thread", "get_attachment",
-        "get_attachment_link", "get_upload_link", "get_draft", "list_categories", "list_inbox_threads"}
+        "get_attachment_link", "get_upload_link", "get_draft", "list_categories", "list_inbox_threads",
+        "list_mailing_lists", "list_rules", "get_rule"}
     assert [n for n, t in tools.items() if not t.output_schema] == ["get_attachment"]  # may return an image
 
 

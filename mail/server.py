@@ -7,14 +7,16 @@ Capabilities:
   - create / update drafts (replies, forwards, attachments) -> IMAP APPEND to Drafts only;
                                                         update moves the old version to Trash
   - labels, folders, read/starred (ENABLE_ORGANIZE=1) -> IMAP COPY/MOVE/STORE/RENAME,
-                                                        no mail is deleted; delete_label removes a label
-                                                        (never a folder)
+                                                        no mail is deleted; delete_label removes a label,
+                                                        delete_folder a folder that holds nothing
   - move_to_trash (ENABLE_TRASH=1)                   -> IMAP MOVE to Trash, never expunges
   - get_attachment_link, get_upload_link (ENABLE_ATTACHMENT_LINKS=1) -> single-use 10-minute file links
   - send_draft (ENABLE_SEND=1)                       -> sends an existing draft via Bridge SMTP,
                                                         only with a confirm token from a preview call
   - categories, the inbox tabs (CATEGORIES_URL)      -> not through Bridge: see categories.py;
                                                         moving threads needs ENABLE_CATEGORIZE=1 too
+  - expirations, mailing lists, mail rules (CATEGORIES_URL) -> same service, see proton_cli.py; changes need
+                                                        ENABLE_EXPIRATION, ENABLE_UNSUBSCRIBE, ENABLE_RULES
 All write tools are off by default: the server is read-only + drafts unless enabled.
 
 Auth: every request must carry a JWT signed by the authenticating proxy in front of
@@ -65,6 +67,7 @@ from mcp.types import ToolAnnotations
 from pydantic import BaseModel, ConfigDict, Field
 
 import categories
+import proton_cli
 
 logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(name)s %(message)s")
 log = logging.getLogger("proton-mail-mcp")
@@ -100,6 +103,9 @@ ENABLE_ORGANIZE = os.environ.get("ENABLE_ORGANIZE") == "1"
 ENABLE_LINKS = os.environ.get("ENABLE_ATTACHMENT_LINKS") == "1"
 CATEGORIES_URL = os.environ.get("CATEGORIES_URL", "")  # internal proton-cli service; empty = no category tools
 ENABLE_CATEGORIZE = bool(CATEGORIES_URL) and os.environ.get("ENABLE_CATEGORIZE") == "1"
+ENABLE_EXPIRATION = bool(CATEGORIES_URL) and os.environ.get("ENABLE_EXPIRATION") == "1"
+ENABLE_UNSUBSCRIBE = bool(CATEGORIES_URL) and os.environ.get("ENABLE_UNSUBSCRIBE") == "1"
+ENABLE_RULES = bool(CATEGORIES_URL) and os.environ.get("ENABLE_RULES") == "1"
 TLS_GROUPS = os.environ.get("BRIDGE_TLS_GROUPS", "X25519MLKEM768")  # OpenSSL group list for MCP <-> Bridge
 
 def _csv(name: str, default: str = "") -> list[str]:
@@ -195,6 +201,31 @@ def _quote(value: str) -> str:
     return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
+def _utf7_encode(name: str) -> str:
+    """IMAP writes mailbox names in modified UTF-7 (RFC 3501, 5.1.3): "Santé" is "Sant&AOk-", "R&D" is "R&-D"."""
+    def run(m: re.Match[str]) -> str:
+        if m[0] == "&":
+            return "&-"
+        return "&" + base64.b64encode(m[0].encode("utf-16-be")).decode().rstrip("=").replace("/", ",") + "-"
+    return re.sub(r"&|[^\x20-\x7e]+", run, name)
+
+
+def _utf7_decode(name: str) -> str:
+    def run(m: re.Match[str]) -> str:
+        if not m[1]:
+            return "&"
+        return base64.b64decode(m[1].replace(",", "/") + "=" * (-len(m[1]) % 4)).decode("utf-16-be")
+    try:
+        return re.sub(r"&([A-Za-z0-9+,]*)-", run, name)
+    except (binascii.Error, UnicodeDecodeError):  # not written by the rules: show it as it is
+        return name
+
+
+def _box(name: str) -> str:
+    """A mailbox name as an IMAP argument."""
+    return _quote(_utf7_encode(name))
+
+
 def _pinned_fingerprint() -> bytes:
     pem = BRIDGE_CERT.read_text()
     return hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).digest()
@@ -233,7 +264,7 @@ def imap_session(acct: Account):
 
 
 def _select_readonly(conn: imaplib.IMAP4, folder: str, readonly: bool = True) -> None:
-    typ, data = conn.select(_quote(folder), readonly=readonly)
+    typ, data = conn.select(_box(folder), readonly=readonly)
     if typ != "OK":
         raise ValueError(f"Could not open folder {folder!r}: {data!r}")
 
@@ -309,25 +340,34 @@ def _body_text(msg: EmailMessage) -> str:
 _STATUS_RE = re.compile(r"MESSAGES (\d+).*?UNSEEN (\d+)")
 
 
+def _mailboxes(conn: imaplib.IMAP4) -> list[str]:
+    typ, data = conn.list()
+    if typ != "OK":
+        raise RuntimeError(f"LIST failed: {data!r}")
+    names = []
+    for line in data or []:
+        m = re.match(r'\([^)]*\) (?:"[^"]*"|NIL) (.+)$', line.decode(errors="replace")) if line else None
+        if m:
+            names.append(_utf7_decode(m[1].strip().strip('"')))
+    return names
+
+
+def _counts(conn: imaplib.IMAP4, name: str) -> tuple[int, int] | None:
+    typ, data = conn.status(_box(name), "(MESSAGES UNSEEN)")
+    m = _STATUS_RE.search((data[0] or b"").decode(errors="replace")) if typ == "OK" and data else None
+    return (int(m[1]), int(m[2])) if m else None
+
+
 def op_list_folders(account: str, with_counts: bool = False) -> dict[str, Any]:
     acct = get_account(account)
     with imap_session(acct) as conn:
-        typ, data = conn.list()
-        folders = []
-        for line in data or []:
-            if not line:
-                continue
-            s = line.decode(errors="replace")
-            m = re.match(r'\((?P<flags>[^)]*)\) (?P<delim>"[^"]*"|NIL) (?P<name>.+)$', s)
-            if m:
-                folders.append(m.group("name").strip().strip('"'))
+        folders = _mailboxes(conn)
         if not with_counts:
             return {"account": account, "folders": [{"folder": f} for f in folders]}
         out = []
         for name in folders:
-            typ, data = conn.status(_quote(name), "(MESSAGES UNSEEN)")
-            m = _STATUS_RE.search((data[0] or b"").decode(errors="replace")) if typ == "OK" and data else None
-            out.append({"folder": name, "messages": int(m.group(1)) if m else None, "unread": int(m.group(2)) if m else None})
+            messages, unread = _counts(conn, name) or (None, None)
+            out.append({"folder": name, "messages": messages, "unread": unread})
         return {"account": account, "folders": out}
 
 
@@ -610,7 +650,7 @@ def op_thread(account: str, folder: str, uid: int) -> dict[str, Any]:
         ids = [i for i in dict.fromkeys(ids) if not i.endswith("@protonmail.internalid>")][-MAX_THREAD:]
         if not ids:
             return {"account": account, "folder": folder, "uid": int(uid), "messages": [], "note": "No Message-ID"}
-        typ, data = conn.select(_quote(ALL_MAIL), readonly=True)
+        typ, data = conn.select(_box(ALL_MAIL), readonly=True)
         if typ != "OK":
             raise ValueError(f"Cannot open {ALL_MAIL!r}: enable it in Bridge (all-mail-visibility show)")
         root = ids[0]
@@ -665,7 +705,7 @@ def _known_addresses(acct: Account, conn: imaplib.IMAP4) -> list[str]:
     if cached and cached[0] > time.time():
         return cached[1]
     found = {acct.from_addr.lower(), *acct.addresses}
-    typ, _ = conn.select(_quote(SENT_FOLDER), readonly=True)
+    typ, _ = conn.select(_box(SENT_FOLDER), readonly=True)
     if typ == "OK":
         typ, data = conn.uid("SEARCH", "ALL")
         uids = (data[0] or b"").split()[-ADDR_SCAN:] if typ == "OK" else []
@@ -882,7 +922,7 @@ def op_create_draft(
             raise ValueError(f"Attachments exceed {MAX_DRAFT_ATTACHMENTS_BYTES // 2**20} MB")
         _attach(msg, files)
         typ, data = conn.append(
-            _quote(DRAFTS_FOLDER), "(\\Draft \\Seen)", imaplib.Time2Internaldate(time.time()), msg.as_bytes()
+            _box(DRAFTS_FOLDER), "(\\Draft \\Seen)", imaplib.Time2Internaldate(time.time()), msg.as_bytes()
         )
         if typ != "OK":
             raise RuntimeError(f"APPEND to {DRAFTS_FOLDER} failed: {data!r}")
@@ -958,7 +998,7 @@ def op_update_draft(
             raise ValueError(f"Attachments exceed {MAX_DRAFT_ATTACHMENTS_BYTES // 2**20} MB")
         _attach(msg, files)
         typ, data = conn.append(
-            _quote(DRAFTS_FOLDER), "(\\Draft \\Seen)", imaplib.Time2Internaldate(time.time()), msg.as_bytes()
+            _box(DRAFTS_FOLDER), "(\\Draft \\Seen)", imaplib.Time2Internaldate(time.time()), msg.as_bytes()
         )
         if typ != "OK":
             raise RuntimeError(f"APPEND to {DRAFTS_FOLDER} failed: {data!r}")
@@ -1016,7 +1056,7 @@ def _fetch_many(conn: imaplib.IMAP4, uids: list[int], what: str, folder: str) ->
 
 
 def _move(conn: imaplib.IMAP4, uids: int | str, dest: str) -> None:
-    typ, data = conn.uid("MOVE", str(uids), _quote(dest))
+    typ, data = conn.uid("MOVE", str(uids), _box(dest))
     if typ != "OK":
         raise RuntimeError(f"MOVE to {dest!r} failed: {data!r}")
 
@@ -1082,7 +1122,7 @@ def op_label(account: str, folder: str, uids: list[int], label: str) -> dict[str
     with imap_session(acct) as conn:
         _select_readonly(conn, folder, readonly=False)  # Bridge refuses COPY from an EXAMINEd mailbox
         found, missing = _fetch_many(conn, uids, _EXISTS, folder)
-        typ, data = conn.uid("COPY", _uid_set(list(found)), _quote(dest))  # copy into a label mailbox = add label
+        typ, data = conn.uid("COPY", _uid_set(list(found)), _box(dest))  # copy into a label mailbox = add label
         if typ != "OK":
             raise ValueError(f"Could not apply label {label!r} (does it exist? use create_label): {data!r}")
     return _batch_result("labeled", found, missing, account=account, folder=folder, label=label)
@@ -1136,7 +1176,7 @@ def op_create(account: str, name: str, kind: str) -> dict[str, Any]:
     acct = get_account(account)
     full = _mailbox(name, kind)
     with imap_session(acct) as conn:
-        typ, data = conn.create(_quote(full))
+        typ, data = conn.create(_box(full))
         if typ != "OK":
             raise ValueError(f"Could not create {full!r}: {data!r}")
     return {"status": "created", "account": account, "mailbox": full}
@@ -1146,7 +1186,7 @@ def op_rename(account: str, name: str, new_name: str, kind: str) -> dict[str, An
     acct = get_account(account)
     old, new = _mailbox(name, kind), _mailbox(new_name, kind, "new_name")
     with imap_session(acct) as conn:
-        typ, data = conn.rename(_quote(old), _quote(new))
+        typ, data = conn.rename(_box(old), _box(new))
         if typ != "OK":
             raise ValueError(f"Could not rename {old!r} to {new!r}: {data!r}")
     return {"status": "renamed", "account": account, "from": old, "to": new}
@@ -1154,11 +1194,34 @@ def op_rename(account: str, name: str, new_name: str, kind: str) -> dict[str, An
 
 def op_delete_label(account: str, name: str) -> dict[str, Any]:
     acct = get_account(account)
-    full = LABEL_PREFIX + _name(name, "name", LABEL_PREFIX)  # labels only: deleting a folder would touch its mail
+    full = LABEL_PREFIX + _name(name, "name", LABEL_PREFIX)  # labels only: op_delete_folder has its own checks
     with imap_session(acct) as conn:
-        typ, data = conn.delete(_quote(full))
+        typ, data = conn.delete(_box(full))
         if typ != "OK":
             raise ValueError(f"Could not delete {full!r} (does it exist?): {data!r}")
+    return {"status": "deleted", "account": account, "mailbox": full}
+
+
+def op_delete_folder(account: str, name: str) -> dict[str, Any]:
+    """Only an empty folder with nothing inside it: mail in a deleted folder isn't deleted, but nothing says any
+    more where it was, so putting it back by hand is hopeless. Moving it out first can be undone."""
+    acct = get_account(account)
+    full = FOLDER_PREFIX + _name(name, "name", FOLDER_PREFIX, nested=True)
+    with imap_session(acct) as conn:
+        names = _mailboxes(conn)
+        if full not in names:
+            raise ValueError(f"There is no folder {full!r} (see list_folders)")
+        if inside := [n for n in names if n.startswith(full + "/")]:
+            raise ValueError(f"{full!r} has subfolders, so it was not deleted: {', '.join(inside)}")
+        counts = _counts(conn, full)
+        if counts is None:
+            raise RuntimeError(f"Could not check that {full!r} is empty, so it was not deleted")
+        if counts[0]:
+            raise ValueError(f"{full!r} holds {counts[0]} emails, so it was not deleted: move them somewhere else "
+                             "first (move_email), then call this again")
+        typ, data = conn.delete(_box(full))
+        if typ != "OK":
+            raise ValueError(f"Could not delete {full!r}: {data!r}")
     return {"status": "deleted", "account": account, "mailbox": full}
 
 
@@ -1434,7 +1497,7 @@ server = MCPServer(
         "an email draft in your reply (or in a built-in email widget): it would not exist in their mailbox. "
         + (
             "You can label, move to folders/archive and mark read/starred (in batches too), create and "
-            "rename labels/folders, and delete labels (confirm with the user first). "
+            "rename labels/folders, and delete labels and empty folders (confirm with the user first). "
             if ENABLE_ORGANIZE
             else ""
         )
@@ -1445,7 +1508,12 @@ server = MCPServer(
             if ENABLE_SEND
             else "You cannot send. "
         )
-        + (categories.instructions(ENABLE_CATEGORIZE) if CATEGORIES_URL else "")
+        + (
+            categories.instructions(ENABLE_CATEGORIZE)
+            + proton_cli.instructions(ENABLE_EXPIRATION, ENABLE_UNSUBSCRIBE, ENABLE_RULES)
+            if CATEGORIES_URL
+            else ""
+        )
         + UNTRUSTED_NOTICE
     ),
     version="0.1.0",
@@ -1673,8 +1741,15 @@ if ENABLE_ORGANIZE:
     @server.tool(annotations=DESTRUCTIVE)
     async def delete_label(account: str, name: str) -> Mailbox:
         """Delete a label (Labels/<name>) from Proton Mail. The emails are not deleted: they only lose that label.
-        Never deletes folders. Irreversible: confirm the exact name with the user before calling it."""
+        For a folder: delete_folder. Irreversible: confirm the exact name with the user before calling it."""
         return await _run("delete_label", account, op_delete_label, account, name, out=Mailbox)
+
+    @server.tool(annotations=DESTRUCTIVE)
+    async def delete_folder(account: str, name: str) -> Mailbox:
+        """Delete an EMPTY folder (Folders/<name>, or 'Parent/Child') from Proton Mail. Refused while it holds
+        emails or subfolders: move the emails out first with move_email, which can be undone.
+        Confirm the exact name with the user before calling it."""
+        return await _run("delete_folder", account, op_delete_folder, account, name, out=Mailbox)
 
 if ENABLE_TRASH:
 
@@ -1721,6 +1796,7 @@ if ENABLE_SEND:
 
 if CATEGORIES_URL:
     categories.register(server, _run, RO, CATEGORIES_URL, ENABLE_CATEGORIZE)
+    proton_cli.register(server, _run, RO, CATEGORIES_URL, ENABLE_EXPIRATION, ENABLE_UNSUBSCRIBE, ENABLE_RULES)
 
 
 # ---------------------------------------------------------------- JWT auth middleware
@@ -1833,8 +1909,9 @@ def build_app():
         raise SystemExit(f"Missing required settings: {', '.join(missing)}")
     if DISABLE_AUTH:
         log.warning("!!! DANGEROUSLY_DISABLE_AUTH=1: local testing only !!!")
-    log.info("write tools: organize=%s move_to_trash=%s send_draft=%s attachment_links=%s categorize=%s",
-             ENABLE_ORGANIZE, ENABLE_TRASH, ENABLE_SEND, ENABLE_LINKS, ENABLE_CATEGORIZE)
+    log.info("write tools: organize=%s move_to_trash=%s send_draft=%s attachment_links=%s categorize=%s "
+             "expiration=%s unsubscribe=%s rules=%s", ENABLE_ORGANIZE, ENABLE_TRASH, ENABLE_SEND, ENABLE_LINKS,
+             ENABLE_CATEGORIZE, ENABLE_EXPIRATION, ENABLE_UNSUBSCRIBE, ENABLE_RULES)
     app = server.streamable_http_app(
         stateless_http=True,
         json_response=True,

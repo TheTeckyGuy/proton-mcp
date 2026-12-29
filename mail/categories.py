@@ -3,7 +3,7 @@ Proton Mail categories (the inbox tabs: Primary, Social, Promotions...).
 
 Proton Bridge does not pass categories on, so these tools don't use it: they ask a small internal service that
 runs proton-cli (CATEGORIES_URL). That service holds its own Proton session and decides what can be done with
-it; this module only passes the request on. The service must not be reachable from anywhere but this server.
+it; this module only passes the request on. proton_cli.py has the tools for its other requests. The service must not be reachable from anywhere but this server.
 
   GET  /categories  -> {"categories": [{"name", "shown"}]}
   POST /threads     -> {"threads": [...], "total", "page", "has_more"}
@@ -29,7 +29,8 @@ Category = Literal["primary", "social", "promotions", "newsletters", "transactio
 
 class CategoryInfo(BaseModel):
     name: str
-    shown: bool = Field(description="False = the tab is hidden: its mail shows under Primary in Proton's apps")
+    shown: bool | None = Field(description="False = the tab is hidden: its mail shows under Primary in Proton's apps. "
+                                           "null = Proton does not say")
 
 
 class Categories(BaseModel):
@@ -42,13 +43,14 @@ class ThreadSender(BaseModel):
 
 
 class InboxThread(BaseModel):
-    id: str = Field(description="For move_to_category only: not a uid")
+    id: str = Field(description="For move_to_category and set_expiration only: not a uid")
     subject: str
     senders: list[ThreadSender]
     last_message: str
     messages: int
     unread: bool
     categories: list[str]
+    expires: str | None = Field(None, description="When it deletes itself, if it does")
 
 
 class InboxThreads(BaseModel):
@@ -84,7 +86,8 @@ def ask(url: str, path: str, body: dict[str, Any] | None = None) -> dict[str, An
             message = f"the category service answered with an error ({exc.code})"
         raise (ValueError if exc.code == 400 else RuntimeError)(message) from exc
     except OSError as exc:  # not running, not on this network, or too slow
-        hint = " If this was a move, list the threads again to see where they are." if path == "/move" else ""
+        hint = ("" if path in ("/categories", "/threads", "/lists", "/rules", "/rule")
+                else " The change may have been made: list again to check.")
         raise RuntimeError(f"The category service (proton-cli) is not running or did not answer.{hint} "
                            "The other mail tools don't need it.") from exc
     except ValueError as exc:
@@ -119,7 +122,7 @@ def register(server, run, read_only: ToolAnnotations, url: str, can_move: bool) 
         page: int = 0,
     ) -> InboxThreads:
         """List inbox threads, newest first, each with the category it is in now (more than one when its messages
-        are sorted apart). Without category: the whole inbox. newer_than is an age: 3h, 7d, 2w. from_date and
+        are sorted apart) and the date it deletes itself, if it does. Without category: the whole inbox. newer_than is an age: 3h, 7d, 2w. from_date and
         to_date are days, both included (YYYY-MM-DD). sender matches the address. limit: up to 100.
         Senders, subjects and dates only, and nothing is marked as read: to search the text of emails or read
         them, use search_emails and read_email."""
